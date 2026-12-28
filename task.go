@@ -138,6 +138,8 @@ type Task struct {
 	index            int
 	delayIndex       int
 	doneOnce         sync.Once
+	settled          bool
+	settledCh        chan struct{}
 	durableLease     *DurableTaskLease
 	skipWg           bool
 }
@@ -379,6 +381,40 @@ func (task *Task) markTerminal(status TaskStatus, result any, err error) bool {
 	}
 
 	return true
+}
+
+// settledChan returns a channel that is closed once the task has reached a
+// terminal state and its completion has been fully recorded. The channel is
+// created on demand because tasks are commonly built as struct literals.
+func (task *Task) settledChan() <-chan struct{} {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+
+	if task.settledCh == nil {
+		task.settledCh = make(chan struct{})
+
+		if task.settled {
+			close(task.settledCh)
+		}
+	}
+
+	return task.settledCh
+}
+
+// markSettled releases everything blocked on settledChan.
+func (task *Task) markSettled() {
+	task.mu.Lock()
+	defer task.mu.Unlock()
+
+	if task.settled {
+		return
+	}
+
+	task.settled = true
+
+	if task.settledCh != nil {
+		close(task.settledCh)
+	}
 }
 
 func (task *Task) isCancelled() bool {

@@ -552,16 +552,19 @@ func (tm *TaskManager) finalizeDurableTaskRun(
 	result any,
 	err error,
 ) (any, error) {
+	// Record the outcome in the backend before finishing the task: finishTask
+	// publishes the result, and a subscriber must not observe a result whose
+	// backend state is still pending.
 	if err == nil {
-		tm.finishTask(task, Completed, result, nil)
 		tm.ackDurable(ctx, lease)
+		tm.finishTask(task, Completed, result, nil)
 
 		return result, nil
 	}
 
 	if errors.Is(execErr, context.Canceled) || errors.Is(err, context.Canceled) {
-		tm.finishTask(task, Cancelled, result, ErrTaskCancelled)
 		tm.failDurable(ctx, lease, ErrTaskCancelled)
+		tm.finishTask(task, Cancelled, result, ErrTaskCancelled)
 
 		return result, ErrTaskCancelled
 	}

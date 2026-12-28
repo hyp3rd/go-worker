@@ -561,6 +561,11 @@ func (tm *TaskManager) SetResultsDropPolicy(policy ResultDropPolicy) {
 }
 
 // ExecuteTask executes a task given its ID and returns the result.
+//
+// Workers start with the manager, so the pool may claim a registered task
+// before this call does. ExecuteTask never runs a task twice: when the task is
+// already running or finished it waits for that run to settle, bounded by ctx
+// and, when positive, by timeout, and returns that run's result and error.
 func (tm *TaskManager) ExecuteTask(ctx context.Context, id uuid.UUID, timeout time.Duration) (any, error) {
 	if ctx == nil {
 		return nil, ErrInvalidTaskContext
@@ -589,7 +594,11 @@ func (tm *TaskManager) ExecuteTask(ctx context.Context, id uuid.UUID, timeout ti
 		return nil, err
 	}
 
-	return tm.runTask(ctx, task, timeout)
+	if !task.markRunning() {
+		return tm.awaitTask(ctx, task, timeout)
+	}
+
+	return tm.runClaimedTask(ctx, task, timeout)
 }
 
 // GetTask gets a task by its ID.
@@ -616,6 +625,36 @@ func (tm *TaskManager) GetTasks() []*Task {
 	}
 
 	return tasks
+}
+
+// awaitTask blocks until a task claimed by another runner settles and reports
+// that run's outcome. The wait is bounded by ctx, by the manager's lifetime
+// and, when positive, by timeout.
+func (tm *TaskManager) awaitTask(ctx context.Context, task *Task, timeout time.Duration) (any, error) {
+	settled := task.settledChan()
+
+	// Prefer an outcome that is already available over a done context.
+	select {
+	case <-settled:
+		return task.Result(), task.Error()
+	default:
+	}
+
+	if timeout > 0 {
+		var cancel context.CancelFunc
+
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	select {
+	case <-settled:
+		return task.Result(), task.Error()
+	case <-ctx.Done():
+		return nil, ewrap.Wrap(ctx.Err(), ErrMsgContextDone)
+	case <-tm.ctx.Done():
+		return nil, ewrap.Wrap(tm.ctx.Err(), "task manager context done")
+	}
 }
 
 func (tm *TaskManager) cancelContext() {
@@ -1102,6 +1141,11 @@ func (tm *TaskManager) runTask(ctx context.Context, task *Task, timeout time.Dur
 		return nil, ErrTaskAlreadyStarted
 	}
 
+	return tm.runClaimedTask(ctx, task, timeout)
+}
+
+// runClaimedTask executes a task the caller has already marked as running.
+func (tm *TaskManager) runClaimedTask(ctx context.Context, task *Task, timeout time.Duration) (any, error) {
 	tm.hookStart(task)
 	tm.recordJobStart(task)
 
@@ -1261,9 +1305,15 @@ func (tm *TaskManager) finishTask(task *Task, status TaskStatus, result any, err
 	}
 
 	task.doneOnce.Do(func() {
+		// Release waiters (Wait, ExecuteTask) last: once they return, this
+		// task's metrics, hooks and published result must already be observable.
+		// Releasing first also let StopGraceful close the results stream ahead
+		// of the final Publish.
 		if !task.skipWg {
-			tm.wg.Done()
+			defer tm.wg.Done()
 		}
+
+		defer task.markSettled()
 
 		tm.incrementMetric(status)
 		tm.recordLatency(task)
