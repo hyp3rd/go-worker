@@ -17,6 +17,7 @@ const (
 	hookRetryDelay     = 10 * time.Millisecond
 	hookRetryAttempts  = 1
 	hookTasksPerSecond = 1000
+	hookFinishDelay    = 50 * time.Millisecond
 )
 
 func TestTaskManager_Hooks(t *testing.T) {
@@ -112,5 +113,50 @@ func TestTaskManager_HookRetry(t *testing.T) {
 
 	if retries.Load() != 1 {
 		t.Fatalf("expected retry hook 1, got %d", retries.Load())
+	}
+}
+
+// Wait must not return until a task's completion has been fully recorded,
+// including the OnFinish hook, metrics and the published result.
+func TestTaskManager_WaitObservesFinishHook(t *testing.T) {
+	t.Parallel()
+
+	tm := worker.NewTaskManager(context.TODO(), maxWorkers, maxTasks, tasksPerSecond, time.Second*30, time.Second*30, maxRetries)
+
+	var finished atomic.Bool
+
+	tm.SetHooks(worker.TaskHooks{
+		OnFinish: func(_ *worker.Task, _ worker.TaskStatus, _ any, _ error) {
+			time.Sleep(hookFinishDelay)
+			finished.Store(true)
+		},
+	})
+
+	task := &worker.Task{
+		ID:       uuid.New(),
+		Execute:  func(_ context.Context, _ ...any) (any, error) { return taskName, nil },
+		Priority: 10,
+		Ctx:      context.Background(),
+	}
+
+	err := tm.RegisterTask(context.TODO(), task)
+	if err != nil {
+		t.Fatalf(errMsgFailedRegisterTask, err)
+	}
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), hookWaitTimeout)
+	defer cancel()
+
+	err = tm.Wait(waitCtx)
+	if err != nil {
+		t.Fatalf(ErrMsgWaitReturnedError, err)
+	}
+
+	if !finished.Load() {
+		t.Fatal("Wait returned before the OnFinish hook completed")
+	}
+
+	if got := tm.GetMetrics().TaskLatencyCount; got != 1 {
+		t.Fatalf("expected latency count 1 after Wait, got %d", got)
 	}
 }

@@ -1,9 +1,9 @@
 include .project-settings.env
 
 REPO_ROOT = $(shell git rev-parse --show-toplevel)
-GOLANGCI_LINT_VERSION ?= v2.15.0
-BUF_VERSION ?= v1.75.0
-GO_VERSION ?= 1.27.3
+GOLANGCI_LINT_VERSION ?= v2.16.0
+BUF_VERSION ?= v1.76.0
+GO_VERSION ?= 1.27.5
 GCI_PREFIX ?= github.com/hyp3rd/go-worker
 PROTO_ENABLED ?= true
 BENCHTIME ?= 1s

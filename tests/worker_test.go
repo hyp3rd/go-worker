@@ -32,6 +32,8 @@ const (
 	cancelRetryDelay         = 50 * time.Millisecond
 	cancelWaitTimeout        = time.Second
 	fanOutWaitTimeout        = time.Second
+	executeWaitTimeout       = 2 * time.Second
+	executeTaskTimeout       = 10 * time.Second
 )
 
 func TestTaskManager_NewTaskManager(t *testing.T) {
@@ -85,17 +87,22 @@ func TestTaskManager_StreamResults(t *testing.T) {
 		Ctx:      context.Background(),
 	}
 
+	// Subscribe first: a result published before the subscription exists is dropped.
+	results, cancel := tm.SubscribeResults(1)
+	defer cancel()
+
 	err := tm.RegisterTask(context.TODO(), task)
 	if err != nil {
 		t.Fatalf(errMsgFailedRegisterTask, err)
 	}
 
-	results, cancel := tm.SubscribeResults(1)
-	defer cancel()
-
-	res := <-results
-	if res.Task == nil {
-		t.Fatal("results channel is nil")
+	select {
+	case res := <-results:
+		if res.Task == nil {
+			t.Fatal("results channel is nil")
+		}
+	case <-time.After(resultsWaitTimeout):
+		t.Fatal("timeout waiting for result")
 	}
 }
 
@@ -145,11 +152,107 @@ func TestTaskManager_ExecuteTask(t *testing.T) {
 
 	res, err := tm.ExecuteTask(context.TODO(), task.ID, time.Second*10)
 	if err != nil {
-		t.Fatal("Task execution failed")
+		t.Fatalf("Task execution failed: %v", err)
 	}
 
 	if res == nil {
 		t.Fatal("Task result is nil")
+	}
+}
+
+// A pool worker may claim a registered task before ExecuteTask gets to it.
+// ExecuteTask must then hand back that run's outcome instead of failing.
+func TestTaskManager_ExecuteTask_ClaimedByPool(t *testing.T) {
+	t.Parallel()
+
+	tm := worker.NewTaskManager(context.TODO(), maxWorkers, maxTasks, tasksPerSecond, time.Second*30, time.Second*30, maxRetries)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	task := &worker.Task{
+		ID: uuid.New(),
+		Execute: func(_ context.Context, _ ...any) (any, error) {
+			close(started)
+			<-release
+
+			return taskName, nil
+		},
+		Priority: 10,
+		Ctx:      context.Background(),
+	}
+
+	err := tm.RegisterTask(context.TODO(), task)
+	if err != nil {
+		t.Fatalf(errMsgFailedRegisterTask, err)
+	}
+
+	select {
+	case <-started:
+	case <-time.After(executeWaitTimeout):
+		t.Fatal("pool worker did not start the task")
+	}
+
+	type outcome struct {
+		res any
+		err error
+	}
+
+	done := make(chan outcome, 1)
+
+	go func() {
+		res, execErr := tm.ExecuteTask(context.TODO(), task.ID, executeTaskTimeout)
+		done <- outcome{res: res, err: execErr}
+	}()
+
+	close(release)
+
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatalf("ExecuteTask returned error: %v", got.err)
+		}
+
+		if got.res != taskName {
+			t.Fatalf("expected result %q, got %v", taskName, got.res)
+		}
+	case <-time.After(executeWaitTimeout):
+		t.Fatal("timeout waiting for ExecuteTask")
+	}
+}
+
+func TestTaskManager_ExecuteTask_AlreadyCompleted(t *testing.T) {
+	t.Parallel()
+
+	tm := worker.NewTaskManager(context.TODO(), maxWorkers, maxTasks, tasksPerSecond, time.Second*30, time.Second*30, maxRetries)
+
+	task := &worker.Task{
+		ID:       uuid.New(),
+		Execute:  func(_ context.Context, _ ...any) (any, error) { return taskName, nil },
+		Priority: 10,
+		Ctx:      context.Background(),
+	}
+
+	err := tm.RegisterTask(context.TODO(), task)
+	if err != nil {
+		t.Fatalf(errMsgFailedRegisterTask, err)
+	}
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), executeWaitTimeout)
+	defer cancel()
+
+	err = tm.Wait(waitCtx)
+	if err != nil {
+		t.Fatalf(ErrMsgWaitReturnedError, err)
+	}
+
+	res, err := tm.ExecuteTask(context.TODO(), task.ID, executeTaskTimeout)
+	if err != nil {
+		t.Fatalf("ExecuteTask returned error: %v", err)
+	}
+
+	if res != taskName {
+		t.Fatalf("expected result %q, got %v", taskName, res)
 	}
 }
 

@@ -410,7 +410,7 @@ func newRedisClient(cfg config) (rueidis.Client, error) {
 			MinVersion: tls.VersionTLS12,
 		}
 		if cfg.redisTLSInsec {
-			tlsCfg.InsecureSkipVerify = true
+			tlsCfg.InsecureSkipVerify = true // #nosec G402
 		}
 
 		options.TLSConfig = tlsCfg

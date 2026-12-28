@@ -45,7 +45,7 @@ func (cfg *redisConfig) tlsConfig() *tls.Config {
 	}
 
 	if cfg.skipTLSVerify {
-		tlsCfg.InsecureSkipVerify = true
+		tlsCfg.InsecureSkipVerify = true // #nosec G402
 	}
 
 	return tlsCfg

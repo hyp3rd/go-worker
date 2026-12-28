@@ -64,6 +64,9 @@ Pre-admin (earlier work in this release cycle):
 
 - Duplicate durable cron registrations are now treated as idempotent instead of returning an error.
 - Durable backend records task failure before the lease is finished, preventing a race where the failure state could be lost.
+- Durable backend records the ack (success) and the failure (cancellation) before the task result is published, so result subscribers no longer observe a result whose backend state is still pending.
+- `ExecuteTask` no longer fails with `ErrTaskAlreadyStarted` when a pool worker claims the task first; it waits for that run to settle (bounded by the context and timeout) and returns its result. Calling it for an already finished task returns the stored result.
+- `Wait` (and therefore `StopGraceful`) returns only after a task's metrics, `OnFinish` hook and published result are recorded; previously it could return first, and a graceful stop could drop the final result.
 - Admin events stream gracefully handles client disconnects without leaking goroutines.
 - Confirm dialog accessibility and job event store concurrency safety in the admin UI.
 - React 19 `react-hooks/set-state-in-effect` warnings in the admin UI: redundant prop-mirror effects removed, filter-reset effects converted to the React 19 "reset state during render" pattern, queue pause now uses `useOptimistic`.

@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ const (
 	testTaskName      = "send_email"
 	testTimeout       = 10 * time.Millisecond
 	testResultTimeout = 5 * time.Second
+	testOutcomeDelay  = 50 * time.Millisecond
 	errMarshalPayload = "marshal payload: %v"
 )
 
@@ -34,9 +36,12 @@ type fakeDurableBackend struct {
 	failed    []uuid.UUID
 	extended  []uuid.UUID
 	nackDelay time.Duration
-	nackCh    chan struct{}
-	failCh    chan struct{}
-	extendCh  chan struct{}
+	// outcomeDelay postpones recording an Ack or Fail, widening the window in
+	// which a result could be published ahead of the backend outcome.
+	outcomeDelay time.Duration
+	nackCh       chan struct{}
+	failCh       chan struct{}
+	extendCh     chan struct{}
 }
 
 func (b *fakeDurableBackend) Enqueue(_ context.Context, task worker.DurableTask) error {
@@ -72,6 +77,8 @@ func (b *fakeDurableBackend) Dequeue(_ context.Context, limit int, _ time.Durati
 }
 
 func (b *fakeDurableBackend) Ack(_ context.Context, lease worker.DurableTaskLease) error {
+	time.Sleep(b.outcomeDelay)
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -98,6 +105,8 @@ func (b *fakeDurableBackend) Nack(_ context.Context, lease worker.DurableTaskLea
 }
 
 func (b *fakeDurableBackend) Fail(_ context.Context, lease worker.DurableTaskLease, _ error) error {
+	time.Sleep(b.outcomeDelay)
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -125,6 +134,17 @@ func (b *fakeDurableBackend) Extend(_ context.Context, lease worker.DurableTaskL
 	}
 
 	return nil
+}
+
+// addLease makes a lease available to the next Dequeue. The durable loop starts
+// inside the TaskManager constructor and a result published before anyone has
+// subscribed is dropped, so tests that assert on the results stream hand the
+// lease over only after subscribing.
+func (b *fakeDurableBackend) addLease(lease worker.DurableTaskLease) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.leases = append(b.leases, lease)
 }
 
 type testCodec struct {
@@ -304,19 +324,16 @@ func TestDurableLoop_AckOnSuccess(t *testing.T) {
 		t.Fatalf(errMarshalPayload, err)
 	}
 
-	backend := &fakeDurableBackend{
-		leases: []worker.DurableTaskLease{
-			{
-				Task: worker.DurableTask{
-					ID:      taskID,
-					Handler: testTaskName,
-					Payload: payload,
-					Retries: 0,
-				},
-				Attempts:   1,
-				MaxRetries: 0,
-			},
+	backend := &fakeDurableBackend{}
+	lease := worker.DurableTaskLease{
+		Task: worker.DurableTask{
+			ID:      taskID,
+			Handler: testTaskName,
+			Payload: payload,
+			Retries: 0,
 		},
+		Attempts:   1,
+		MaxRetries: 0,
 	}
 
 	handlers := map[string]worker.DurableHandlerSpec{
@@ -340,6 +357,8 @@ func TestDurableLoop_AckOnSuccess(t *testing.T) {
 
 	results, cancel := tm.SubscribeResults(1)
 	defer cancel()
+
+	backend.addLease(lease)
 
 	select {
 	case res := <-results:
@@ -429,19 +448,16 @@ func TestDurableLoop_FailOnError(t *testing.T) {
 		t.Fatalf(errMarshalPayload, err)
 	}
 
-	backend := &fakeDurableBackend{
-		leases: []worker.DurableTaskLease{
-			{
-				Task: worker.DurableTask{
-					ID:      taskID,
-					Handler: testTaskName,
-					Payload: payload,
-					Retries: 0,
-				},
-				Attempts:   1,
-				MaxRetries: 0,
-			},
+	backend := &fakeDurableBackend{}
+	lease := worker.DurableTaskLease{
+		Task: worker.DurableTask{
+			ID:      taskID,
+			Handler: testTaskName,
+			Payload: payload,
+			Retries: 0,
 		},
+		Attempts:   1,
+		MaxRetries: 0,
 	}
 
 	handlers := map[string]worker.DurableHandlerSpec{
@@ -466,6 +482,8 @@ func TestDurableLoop_FailOnError(t *testing.T) {
 	results, cancel := tm.SubscribeResults(1)
 	defer cancel()
 
+	backend.addLease(lease)
+
 	select {
 	case res := <-results:
 		if res.Error == nil {
@@ -484,6 +502,143 @@ func TestDurableLoop_FailOnError(t *testing.T) {
 
 	if len(backend.acked) != 0 {
 		t.Fatalf("unexpected acked=%v", backend.acked)
+	}
+}
+
+// A subscriber that receives a durable result must find the outcome already
+// recorded in the backend, whichever way the task ended.
+func TestDurableLoop_ResultFollowsBackendAck(t *testing.T) {
+	t.Parallel()
+
+	taskID := uuid.New()
+
+	payload, err := proto.Marshal(&workerpb.SendEmailPayload{To: "ops@example.com"})
+	if err != nil {
+		t.Fatalf(errMarshalPayload, err)
+	}
+
+	backend := &fakeDurableBackend{outcomeDelay: testOutcomeDelay}
+	lease := worker.DurableTaskLease{
+		Task:       worker.DurableTask{ID: taskID, Handler: testTaskName, Payload: payload},
+		Attempts:   1,
+		MaxRetries: 0,
+	}
+
+	handlers := map[string]worker.DurableHandlerSpec{
+		testTaskName: {
+			Make: func() proto.Message { return &workerpb.SendEmailPayload{} },
+			Fn: func(context.Context, proto.Message) (any, error) {
+				return "ok", nil
+			},
+		},
+	}
+
+	tm := worker.NewTaskManagerWithOptions(
+		context.Background(),
+		worker.WithDurableBackend(backend),
+		worker.WithDurableHandlers(handlers),
+		worker.WithDurablePollInterval(testPollInterval),
+		worker.WithDurableLease(testLease),
+	)
+
+	t.Cleanup(func() { stopTaskManager(t, tm) })
+
+	results, cancel := tm.SubscribeResults(1)
+	defer cancel()
+
+	backend.addLease(lease)
+
+	select {
+	case res := <-results:
+		if res.Error != nil {
+			t.Fatalf("unexpected error: %v", res.Error)
+		}
+	case <-time.After(testResultTimeout):
+		t.Fatal("timeout waiting for result")
+	}
+
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+
+	if len(backend.acked) != 1 || backend.acked[0] != taskID {
+		t.Fatalf("result published before backend ack: acked=%+v", backend.acked)
+	}
+}
+
+func TestDurableLoop_ResultFollowsBackendFailOnCancel(t *testing.T) {
+	t.Parallel()
+
+	taskID := uuid.New()
+
+	payload, err := proto.Marshal(&workerpb.SendEmailPayload{To: "ops@example.com"})
+	if err != nil {
+		t.Fatalf(errMarshalPayload, err)
+	}
+
+	backend := &fakeDurableBackend{outcomeDelay: testOutcomeDelay}
+	lease := worker.DurableTaskLease{
+		Task:       worker.DurableTask{ID: taskID, Handler: testTaskName, Payload: payload},
+		Attempts:   1,
+		MaxRetries: 0,
+	}
+
+	started := make(chan struct{})
+	handlers := map[string]worker.DurableHandlerSpec{
+		testTaskName: {
+			Make: func() proto.Message { return &workerpb.SendEmailPayload{} },
+			Fn: func(ctx context.Context, _ proto.Message) (any, error) {
+				close(started)
+				<-ctx.Done()
+
+				return nil, ctx.Err()
+			},
+		},
+	}
+
+	// Cancelling the parent context cancels the running task while leaving the
+	// results stream open, unlike StopNow.
+	parent, cancelParent := context.WithCancel(context.Background())
+
+	tm := worker.NewTaskManagerWithOptions(
+		parent,
+		worker.WithDurableBackend(backend),
+		worker.WithDurableHandlers(handlers),
+		worker.WithDurablePollInterval(testPollInterval),
+		worker.WithDurableLease(testLease),
+	)
+
+	t.Cleanup(func() {
+		cancelParent()
+		tm.StopNow()
+	})
+
+	results, cancel := tm.SubscribeResults(1)
+	defer cancel()
+
+	backend.addLease(lease)
+
+	select {
+	case <-started:
+	case <-time.After(testResultTimeout):
+		t.Fatal("timeout waiting for handler to start")
+	}
+
+	cancelParent()
+
+	select {
+	case res := <-results:
+		if !errors.Is(res.Error, worker.ErrTaskCancelled) {
+			t.Fatalf("expected cancelled result, got %v", res.Error)
+		}
+	case <-time.After(testResultTimeout):
+		t.Fatal("timeout waiting for result")
+	}
+
+	backend.mu.Lock()
+	defer backend.mu.Unlock()
+
+	if len(backend.failed) != 1 || backend.failed[0] != taskID {
+		t.Fatalf("result published before backend fail: failed=%+v", backend.failed)
 	}
 }
 
